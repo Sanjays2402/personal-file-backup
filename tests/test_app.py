@@ -281,6 +281,69 @@ def test_integrity_mismatch_raises_for_retry(mocks, capsys):
     assert "integrity_mismatch" in out
 
 
+@pytest.mark.parametrize("case", ["multipart", "source-kms", "backup-kms"])
+def test_incomparable_etags_verify_copied_version_once(mocks, monkeypatch, case):
+    mock_s3, mock_sns = mocks
+    source = {"ContentLength": 12345, "ETag": '"source"'}
+    if case == "multipart":
+        source["ETag"] = '"source-3"'
+    if case == "source-kms":
+        source["ServerSideEncryption"] = "aws:kms"
+    if case == "backup-kms":
+        monkeypatch.setattr(app, "SSEKMS_KEY_ID", "example-key")
+    mock_s3.head_object.side_effect = [source, {"ContentLength": 12345}]
+    mock_s3.copy_object.return_value = {
+        "VersionId": "v2", "CopyObjectResult": {"ETag": '"backup"'}}
+
+    event = "ObjectCreated:CompleteMultipartUpload" if case == "multipart" else "ObjectCreated:Put"
+    app.handler(_event(_s3_record(event_name=event)), None)
+
+    mock_s3.copy_object.assert_called_once()
+    assert mock_s3.copy_object.call_args.kwargs["CopySourceIfMatch"] == source["ETag"]
+    mock_s3.head_object.assert_called_with(
+        Bucket="my-backup", Key="docs/my report.pdf", VersionId="v2")
+    mock_sns.publish.assert_called_once()
+    assert "Backup version: v2" in mock_sns.publish.call_args.kwargs["Message"]
+
+
+@pytest.mark.parametrize("backup", [{"ContentLength": 12344}, {}, _client_error("403")])
+def test_multipart_size_mismatch_or_unreadable_backup_retries(mocks, backup):
+    mock_s3, mock_sns = mocks
+    mock_s3.head_object.side_effect = [
+        {"ContentLength": 12345, "ETag": '"source-3"'}, backup]
+    mock_s3.copy_object.return_value = {
+        "VersionId": "v2", "CopyObjectResult": {"ETag": '"backup"'}}
+
+    with pytest.raises(RuntimeError, match="failed"):
+        app.handler(_event(_s3_record()), None)
+
+    assert mock_s3.head_object.call_count == 2
+    mock_sns.publish.assert_not_called()
+
+
+def test_multipart_source_head_failure_does_not_send_unverified_receipt(mocks):
+    mock_s3, mock_sns = mocks
+    mock_s3.head_object.side_effect = _client_error("403")
+
+    with pytest.raises(RuntimeError, match="failed"):
+        app.handler(_event(_s3_record(event_name="ObjectCreated:CompleteMultipartUpload")))
+
+    mock_s3.copy_object.assert_not_called()
+    mock_sns.publish.assert_not_called()
+
+
+def test_multipart_requires_backup_version_before_verifying(mocks):
+    mock_s3, mock_sns = mocks
+    mock_s3.head_object.return_value = {"ContentLength": 42, "ETag": '"source-2"'}
+    mock_s3.copy_object.return_value = {"CopyObjectResult": {"ETag": '"backup"'}}
+
+    with pytest.raises(RuntimeError, match="backup version"):
+        app.handler(_event(_s3_record()))
+
+    assert mock_s3.head_object.call_count == 1
+    mock_sns.publish.assert_not_called()
+
+
 def test_integrity_check_skipped_when_etag_unavailable(mocks):
     """No CopyObjectResult ETag (or head failed) -> check skipped, backup proceeds."""
     mock_s3, _ = mocks
@@ -374,6 +437,18 @@ def test_template_function_wiring():
             for key in ("Action", "Resource"):
                 values = stmt[key] if isinstance(stmt[key], list) else [stmt[key]]
                 assert "*" not in values, f"wildcard found in {key}: {values}"
+
+
+def test_template_version_read_is_limited_to_this_inbox_backups():
+    fn = _load_template()["Resources"]["FileBackupFunction"]["Properties"]
+    stmt = next(s for s in fn["Policies"][0]["Statement"]
+                if s["Sid"] == "VerifyBackupVersion")
+    assert stmt["Action"] == "s3:GetObjectVersion"
+    assert stmt["Resource"]["Fn::Intrinsic"] == {
+        "tag": "!Sub", "value": "${BackupBucket.Arn}/*"}
+    tags = stmt["Condition"]["StringEquals"]
+    assert tags["s3:ExistingObjectTag/copied-from"]["Fn::Intrinsic"] == {
+        "tag": "!Ref", "value": "SourceBucketName"}
 
 
 def test_template_lifecycle_expires_noncurrent_versions():

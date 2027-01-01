@@ -14,10 +14,14 @@ No servers, no cron jobs — pure event-driven serverless.
    original metadata, and server-side encryption (SSE-S3 by default, or SSE-KMS
    with your key — see Deploy), and tags it with
    `copied-from=<inbox>` and `copied-at=<timestamp>`.
-   It then **verifies copy integrity**: the `ETag` returned by the copy must
-   match the source object's `ETag`. A mismatch raises, so the S3 event
-   retries the record (the retry is idempotent) and a corrupt copy never
-   slips through silently.
+   When the inbox returns an ETag, the copy is conditional on it still
+   matching. For single-part SSE-S3 objects the Lambda compares the source
+   and copy ETags when available. [Multipart and SSE-KMS ETags](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html)
+   can differ even for identical files. In those cases the Lambda checks
+   the byte length of the exact backup version before sending a receipt.
+   This detects size changes, not same-size corruption. The version check
+   needs `s3:GetObjectVersion` on backups tagged with this inbox. A failed
+   check raises so the event can be retried.
 4. The Lambda **publishes an SNS email** — *"File Backed Up"* — with bucket,
    key, size, backup version ID, and backup time.
 5. Any copy/notify failure **raises**, so the S3 event retries the record
