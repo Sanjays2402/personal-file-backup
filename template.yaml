@@ -144,6 +144,14 @@ Resources:
                 - s3:PutObject
                 - s3:PutObjectTagging
               Resource: !Sub "${BackupBucket.Arn}/*"
+            # HEAD the exact backup version when ETags cannot be compared.
+            - Sid: VerifyBackupVersion
+              Effect: Allow
+              Action: s3:GetObjectVersion
+              Resource: !Sub "${BackupBucket.Arn}/*"
+              Condition:
+                StringEquals:
+                  s3:ExistingObjectTag/copied-from: !Ref SourceBucketName
             - Sid: SendReceipt
               Effect: Allow
               Action:

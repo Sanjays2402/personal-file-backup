@@ -10,8 +10,8 @@ Design notes
   silently skipped.
 * Copies are idempotent — reprocessing the same record (duplicate events,
   retries) simply overwrites the same backup key, so retries are safe.
-* Post-copy integrity check: the ``CopyObjectResult.ETag`` must match the
-  source object's ETag; a mismatch raises so the S3 event retries the record.
+* Compare like-for-like ETags, or check the copied version's size for
+  multipart and KMS objects. A mismatch raises before the receipt is sent.
 * All logs are single-line structured JSON for CloudWatch Logs Insights.
 * Object metadata is preserved (MetadataDirective=COPY); we add S3 tags
   ``copied-from`` / ``copied-at`` so a backup object is always traceable
@@ -23,6 +23,7 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import os
+import re
 import urllib.parse
 
 import boto3
@@ -79,20 +80,14 @@ def _parse_record(record: dict) -> tuple[str, str]:
     return bucket, urllib.parse.unquote_plus(raw_key)
 
 
-def _source_object_info(source_bucket: str, key: str) -> tuple[int | None, str | None]:
-    """Best-effort HEAD of the source object: ``(size, ETag)``.
-
-    The size feeds the receipt email; the ETag is the baseline for the
-    post-copy integrity check. Either may be None; the backup must not
-    depend on this call succeeding.
-    """
+def _source_object_info(source_bucket: str, key: str) -> dict:
+    """Read the size, ETag and encryption mode together when available."""
     try:
-        head = s3().head_object(Bucket=source_bucket, Key=key)
+        return s3().head_object(Bucket=source_bucket, Key=key)
     except Exception as exc:  # noqa: BLE001 - logged, non-fatal
         _log("head_failed", source_bucket=source_bucket, key=key,
              error=str(exc), error_type=type(exc).__name__)
-        return None, None
-    return head.get("ContentLength"), head.get("ETag")
+        return {}
 
 
 def _encryption_kwargs() -> dict:
@@ -102,15 +97,38 @@ def _encryption_kwargs() -> dict:
     return {"ServerSideEncryption": "AES256"}
 
 
-def _copy_object(source_bucket: str, key: str,
-                 source_etag: str | None = None) -> tuple[str, str | None]:
-    """Copy the object into the backup bucket; raises on any failure.
+def _verify_copy(source_bucket: str, key: str, source: dict, response: dict) -> None:
+    """Multipart and KMS ETags need not match even for identical content."""
+    source_etag = source.get("ETag")
+    copy_etag = (response.get("CopyObjectResult") or {}).get("ETag")
+    multipart = any(re.search(r'-[0-9]+"?$', tag or "") for tag in (source_etag, copy_etag))
+    kms = (SSEKMS_KEY_ID or source.get("ServerSideEncryption", "").startswith("aws:kms")
+           or response.get("ServerSideEncryption", "").startswith("aws:kms"))
+    if multipart or kms:
+        # A concurrent write can replace the current key before this HEAD.
+        version_id = response.get("VersionId")
+        size = source.get("ContentLength")
+        if not version_id or size is None:
+            raise RuntimeError("Cannot verify copy without a backup version and source size")
+        backup = s3().head_object(Bucket=BACKUP_BUCKET_NAME, Key=key, VersionId=version_id)
+        if backup.get("ContentLength") != size:
+            _log("integrity_mismatch", key=key, source_size=size,
+                 backup_size=backup.get("ContentLength"))
+            raise RuntimeError("Size mismatch after copy")
+        _log("integrity_verified", key=key, size=size, version_id=version_id)
+    elif source_etag and copy_etag:
+        if source_etag != copy_etag:
+            _log("integrity_mismatch", source_bucket=source_bucket, key=key,
+                 source_etag=source_etag, backup_etag=copy_etag)
+            raise RuntimeError(
+                f"ETag mismatch after copy: source={source_etag} backup={copy_etag}"
+            )
+        _log("integrity_verified", key=key, etag=copy_etag)
 
-    Verifies copy integrity when both ETags are available: the
-    ``CopyObjectResult.ETag`` must match the source object's ETag. A
-    mismatch raises so the S3 event retries the record — reprocessing is
-    idempotent, so a corrupt backup can never slip through silently.
-    """
+
+def _copy_object(source_bucket: str, key: str, source: dict) -> tuple[str, str | None]:
+    """Copy only the source we inspected, then verify before notifying."""
+    conditions = {"CopySourceIfMatch": source["ETag"]} if source.get("ETag") else {}
     copied_at = _now_iso()
     tags = (
         "copied-from=" + urllib.parse.quote(source_bucket, safe="")
@@ -124,21 +142,14 @@ def _copy_object(source_bucket: str, key: str,
             TaggingDirective="REPLACE",
             Tagging=tags,
             MetadataDirective="COPY",
+            **conditions,
             **_encryption_kwargs(),
         )
     except Exception as exc:  # noqa: BLE001 - must surface for retry
         _log("copy_failed", source_bucket=source_bucket, key=key,
              error=str(exc), error_type=type(exc).__name__)
         raise
-    copy_etag = (response.get("CopyObjectResult") or {}).get("ETag")
-    if source_etag and copy_etag and source_etag != copy_etag:
-        _log("integrity_mismatch", source_bucket=source_bucket, key=key,
-             source_etag=source_etag, backup_etag=copy_etag)
-        raise RuntimeError(
-            f"ETag mismatch after copy: source={source_etag} backup={copy_etag}"
-        )
-    if source_etag and copy_etag:
-        _log("integrity_verified", key=key, etag=copy_etag)
+    _verify_copy(source_bucket, key, source, response)
     version_id = response.get("VersionId")
     _log("copied", source_bucket=source_bucket, backup_bucket=BACKUP_BUCKET_NAME,
          key=key, version_id=version_id, copied_at=copied_at)
@@ -171,8 +182,12 @@ def _notify(source_bucket: str, key: str, size: int | None,
 
 def _process_record(record: dict) -> dict:
     source_bucket, key = _parse_record(record)
-    size, source_etag = _source_object_info(source_bucket, key)
-    copied_at, version_id = _copy_object(source_bucket, key, source_etag)
+    source = _source_object_info(source_bucket, key)
+    size = source.get("ContentLength")
+    if record.get("eventName") == "ObjectCreated:CompleteMultipartUpload":
+        if size is None or not source.get("ETag"):
+            raise RuntimeError("Cannot verify multipart upload without source size and ETag")
+    copied_at, version_id = _copy_object(source_bucket, key, source)
     _notify(source_bucket, key, size, copied_at, version_id)
     return {
         "key": key,
